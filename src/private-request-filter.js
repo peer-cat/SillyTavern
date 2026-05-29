@@ -63,6 +63,18 @@ class PrivateRequestAgent extends Agent {
     allowUnresolvedHosts = false;
 
     /**
+     * Whether to enable Happy Eyeballs (autoSelectFamily) for connections
+     * @type {boolean}
+     */
+    enableHappyEyeballs = true;
+
+    /**
+     * Happy Eyeballs connection attempt timeout in milliseconds
+     * @type {number}
+     */
+    happyEyeballsTimeout = 250;
+
+    /**
      * Create a new PrivateRequestAgent instance.
      * @param {object} options
      * @param {string[]} options.privateAddressWhitelist List of private IP addresses or CIDR ranges to allow.
@@ -70,8 +82,10 @@ class PrivateRequestAgent extends Agent {
      * @param {boolean} options.logAllowed Whether to log allowed requests to the console.
      * @param {boolean} options.allowUnresolvedHosts Whether to allow requests to hosts that cannot be resolved.
      * @param {boolean} options.enableKeepAlive Whether to enable HTTP/HTTPS keep-alive.
+     * @param {boolean} [options.enableHappyEyeballs] Whether to enable Happy Eyeballs (RFC 8305) for connections.
+     * @param {number} [options.happyEyeballsTimeout] Happy Eyeballs connection attempt timeout in milliseconds.
      */
-    constructor(options = { privateAddressWhitelist: [], logBlocked: true, logAllowed: false, allowUnresolvedHosts: false, enableKeepAlive: false }) {
+    constructor(options = { privateAddressWhitelist: [], logBlocked: true, logAllowed: false, allowUnresolvedHosts: false, enableKeepAlive: false, enableHappyEyeballs: true, happyEyeballsTimeout: 250 }) {
         super({ keepAlive: options.enableKeepAlive });
 
         const logEntryWarning = (entry, message) => `${color.red('Warning')}: Ignoring invalid private whitelist entry ${color.yellow(entry)} - ${message}`;
@@ -80,6 +94,8 @@ class PrivateRequestAgent extends Agent {
         this.allowUnresolvedHosts = options.allowUnresolvedHosts;
         this.logBlocked = options.logBlocked;
         this.logAllowed = options.logAllowed;
+        this.enableHappyEyeballs = options.enableHappyEyeballs ?? true;
+        this.happyEyeballsTimeout = options.happyEyeballsTimeout ?? 250;
     }
 
     /**
@@ -103,6 +119,7 @@ class PrivateRequestAgent extends Agent {
 
     /**
      * Connect method that checks if the target host resolves to a private IP address and blocks the request if it does.
+     * Supports Happy Eyeballs (RFC 8305) by resolving all addresses and validating them before connecting.
      * @param {http.ClientRequest} _req HTTP request object.
      * @param {import('agent-base').AgentConnectOpts} options Agent connection options.
      */
@@ -121,6 +138,7 @@ class PrivateRequestAgent extends Agent {
 
         /**
          * Establish a connection to the target host using either TLS or a regular socket based on the options provided.
+         * Uses Happy Eyeballs (autoSelectFamily) when enabled to race IPv4/IPv6 connections.
          * @param {string|null} [hostOverride] Pass a host to override the one in options when connecting.
          * @returns {net.Socket|tls.TLSSocket} A socket connected to the target host.
          */
@@ -128,46 +146,44 @@ class PrivateRequestAgent extends Agent {
             if (hostOverride) {
                 options.host = hostOverride;
             }
-            if (options.secureEndpoint) {
-                return tls.connect(options);
+            // Enable Happy Eyeballs for the connection
+            const connectOptions = {
+                ...options,
+                autoSelectFamily: this.enableHappyEyeballs,
+                autoSelectFamilyAttemptTimeout: this.happyEyeballsTimeout,
+            };
+            if (connectOptions.secureEndpoint) {
+                return tls.connect(connectOptions);
             } else {
-                return net.connect(options);
+                return net.connect(connectOptions);
             }
         };
 
         /**
-         * Validate the given IP address against the private address whitelist and connect if it's allowed.
+         * Validate the given IP address against the private address whitelist.
          * @param {string} ip The IP address to validate.
-         * @returns {net.Socket|tls.TLSSocket} A socket connected to the target IP address if it's allowed, otherwise an error is raised.
+         * @returns {boolean} Whether the IP address is allowed (not private or whitelisted).
          */
-        const validateIpAddress = (ip) => {
+        const isIpAllowed = (ip) => {
             // Not a private IP address, allow the request
             if (!this.#isPrivateIp(ip)) {
-                return connect(ip);
+                return true;
             }
-
             // Private IP address, check if it's allowed in the whitelist
-            if (this.#isAllowedPrivateAddress(ip)) {
-                if (this.logAllowed) {
-                    console.info(color.green(LOG_HEADER), 'Allowed request to private IP address:', color.blue(ip));
-                }
-
-                return connect(ip);
-            }
-
-            return raiseError(`Blocked request to private IP address: ${ip}`, this.logBlocked);
+            return this.#isAllowedPrivateAddress(ip);
         };
 
         /**
-         * Resolve the given host to an IP address using DNS lookup.
-         * @param {string} host The host to resolve to an IP address.
-         * @returns {Promise<string>} The resolved IP address for the given host, or an empty string if the host cannot be resolved.
+         * Resolve the given host to all IP addresses using DNS lookup.
+         * Returns all addresses for Happy Eyeballs support.
+         * @param {string} host The host to resolve to IP addresses.
+         * @returns {Promise<dns.LookupAddress[]>} All resolved addresses for the given host.
          */
-        const lookupHost = async (host) => {
+        const lookupHostAll = async (host) => {
             try {
-                return (await dns.promises.lookup(host)).address;
+                return await dns.promises.lookup(host, { all: true });
             } catch {
-                return '';
+                return [];
             }
         };
 
@@ -180,10 +196,19 @@ class PrivateRequestAgent extends Agent {
         const isIp = ipRegex.v4({ exact: true }).test(host) || ipRegex.v6({ exact: true }).test(host);
 
         if (isIp) {
-            return validateIpAddress(host);
+            // Direct IP address - validate and connect
+            if (!isIpAllowed(host)) {
+                return raiseError(`Blocked request to private IP address: ${host}`, this.logBlocked);
+            }
+            if (this.logAllowed && this.#isPrivateIp(host)) {
+                console.info(color.green(LOG_HEADER), 'Allowed request to private IP address:', color.blue(host));
+            }
+            return connect();
         } else {
-            const address = await lookupHost(host);
-            if (!address) {
+            // Hostname - resolve all addresses and validate them all before connecting
+            const addresses = await lookupHostAll(host);
+
+            if (addresses.length === 0) {
                 if (this.allowUnresolvedHosts) {
                     return connect();
                 } else {
@@ -191,7 +216,24 @@ class PrivateRequestAgent extends Agent {
                 }
             }
 
-            return validateIpAddress(address);
+            // Validate ALL resolved addresses to prevent SSRF via DNS rebinding
+            // Block if any address is private and not whitelisted
+            const blockedAddresses = addresses.filter(addr => !isIpAllowed(addr.address));
+            if (blockedAddresses.length > 0) {
+                const blockedIps = blockedAddresses.map(a => a.address).join(', ');
+                return raiseError(`Blocked request to ${host} - resolves to private IP address(es): ${blockedIps}`, this.logBlocked);
+            }
+
+            if (this.logAllowed) {
+                const privateAddrs = addresses.filter(addr => this.#isPrivateIp(addr.address));
+                if (privateAddrs.length > 0) {
+                    console.info(color.green(LOG_HEADER), 'Allowed request to host with private address(es):', color.blue(host), '->', color.blue(privateAddrs.map(a => a.address).join(', ')));
+                }
+            }
+
+            // All addresses validated - connect using the hostname to allow Happy Eyeballs
+            // to race IPv4 and IPv6 connections for optimal performance
+            return connect();
         }
     }
 }
@@ -206,8 +248,10 @@ class PrivateRequestAgent extends Agent {
  * @param {boolean} options.logAllowed Whether to log allowed requests to the console.
  * @param {boolean} options.allowUnresolvedHosts Whether to allow requests to hosts that cannot be resolved.
  * @param {boolean} options.enableKeepAlive Whether to enable HTTP/HTTPS keep-alive.
+ * @param {boolean} [options.enableHappyEyeballs] Whether to enable Happy Eyeballs (RFC 8305) for connections.
+ * @param {number} [options.happyEyeballsTimeout] Happy Eyeballs connection attempt timeout in milliseconds.
  */
-export default function initPrivateRequestFilter({ listen, enabled, privateAddressWhitelist, logBlocked, logAllowed, allowUnresolvedHosts, enableKeepAlive }) {
+export default function initPrivateRequestFilter({ listen, enabled, privateAddressWhitelist, logBlocked, logAllowed, allowUnresolvedHosts, enableKeepAlive, enableHappyEyeballs, happyEyeballsTimeout }) {
     if (!enabled) {
         if (listen) {
             console.warn();
@@ -217,7 +261,7 @@ export default function initPrivateRequestFilter({ listen, enabled, privateAddre
         return;
     }
 
-    const agent = new PrivateRequestAgent({ privateAddressWhitelist, logBlocked, logAllowed, allowUnresolvedHosts, enableKeepAlive });
+    const agent = new PrivateRequestAgent({ privateAddressWhitelist, logBlocked, logAllowed, allowUnresolvedHosts, enableKeepAlive, enableHappyEyeballs, happyEyeballsTimeout });
 
     http.globalAgent = agent;
     https.globalAgent = agent;
