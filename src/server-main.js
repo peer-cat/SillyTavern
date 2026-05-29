@@ -96,9 +96,23 @@ if (!cliArgs.enableIPv6 && !cliArgs.enableIPv4) {
     process.exit(1);
 }
 
-// Set keep-alive preference for all HTTP/HTTPS requests.
-http.globalAgent = new http.Agent({ keepAlive: cliArgs.enableKeepAlive });
-https.globalAgent = new https.Agent({ keepAlive: cliArgs.enableKeepAlive });
+// Set the default auto-select family (Happy Eyeballs RFC 8305) preference.
+// This ensures dual-stack IPv4/IPv6 works for all outgoing connections.
+if (net.setDefaultAutoSelectFamily) {
+    net.setDefaultAutoSelectFamily(cliArgs.enableHappyEyeballs);
+}
+if (net.setDefaultAutoSelectFamilyAttemptTimeout && cliArgs.happyEyeballsTimeout > 0) {
+    net.setDefaultAutoSelectFamilyAttemptTimeout(cliArgs.happyEyeballsTimeout);
+}
+
+// Set keep-alive and Happy Eyeballs preferences for all HTTP/HTTPS requests.
+const globalAgentOptions = {
+    keepAlive: cliArgs.enableKeepAlive,
+    autoSelectFamily: cliArgs.enableHappyEyeballs,
+    autoSelectFamilyAttemptTimeout: cliArgs.happyEyeballsTimeout,
+};
+http.globalAgent = new http.Agent(globalAgentOptions);
+https.globalAgent = new https.Agent(globalAgentOptions);
 
 const app = express();
 app.use(helmet({
@@ -343,11 +357,13 @@ async function preSetupTasks() {
         logAllowed: !!getConfigValue('privateAddressWhitelist.log.allowedRequests', false, 'boolean'),
         allowUnresolvedHosts: !!getConfigValue('privateAddressWhitelist.allowUnresolvedHosts', false, 'boolean'),
         enableKeepAlive: cliArgs.enableKeepAlive,
+        enableHappyEyeballs: cliArgs.enableHappyEyeballs,
+        happyEyeballsTimeout: cliArgs.happyEyeballsTimeout,
     };
     initPrivateRequestFilter(requestFilterOptions);
 
     // Add request proxy.
-    initRequestProxy({ enabled: cliArgs.requestProxyEnabled, url: cliArgs.requestProxyUrl, bypass: cliArgs.requestProxyBypass, enableKeepAlive: cliArgs.enableKeepAlive, privateRequestFilterEnabled: requestFilterOptions.enabled });
+    initRequestProxy({ enabled: cliArgs.requestProxyEnabled, url: cliArgs.requestProxyUrl, bypass: cliArgs.requestProxyBypass, enableKeepAlive: cliArgs.enableKeepAlive, enableHappyEyeballs: cliArgs.enableHappyEyeballs, happyEyeballsTimeout: cliArgs.happyEyeballsTimeout, privateRequestFilterEnabled: requestFilterOptions.enabled });
 
     // Wait for frontend libs to compile
     await webpackMiddleware.runWebpackCompiler({ pruneCache: true });
@@ -469,6 +485,10 @@ function setDnsResolutionOrder() {
         } else {
             dns.setDefaultResultOrder('ipv4first');
             console.log('Preferring IPv4 for DNS resolution');
+        }
+
+        if (cliArgs.enableHappyEyeballs) {
+            console.log(`Happy Eyeballs (RFC 8305) enabled - dual-stack IPv4/IPv6 connections will race (timeout: ${cliArgs.happyEyeballsTimeout}ms)`);
         }
     } catch (error) {
         console.warn('Failed to set DNS resolution order. Possibly unsupported in this Node version.');
